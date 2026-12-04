@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "IBKR Data Filter",
-  "version": "1.0",
+  "version": "1.1",
+  "description": "Download and filter IBKR fund data.",
   "permissions": [
     "activeTab",
     "scripting"
@@ -11,8 +12,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.interactivebrokers.com.au/*"],
-      "js": ["content.js"]
+      "matches": [
+        "https://www.interactivebrokers.com.au/*"
+      ],
+      "js": [
+        "content.js"
+      ]
     }
   ],
   "action": {
