@@ -4,25 +4,34 @@ container.style.position = 'fixed';
 container.style.top = '180px';
 container.style.right = '10px';
 container.style.backgroundColor = 'white';
+container.style.color = 'black';
 container.style.border = '1px solid #ccc';
 container.style.padding = '10px';
-container.style.zIndex = '1000';
-container.style.color = 'black';
+container.style.zIndex = '999999';
+container.style.fontFamily = 'Arial, sans-serif';
+container.style.fontSize = '13px';
 
 container.innerHTML = `
+  <div style="margin-bottom:6px;">
+    <strong>IBKR Fund Downloader</strong>
+  </div>
+
   <input
     type="number"
     id="minYTD"
-    placeholder="Enter min YTD"
+    placeholder="Min YTD"
     step="any"
+    style="width:90px;"
   >
+
   <button id="filterButton">Filter</button>
   <button id="downloadAllButton">Download All</button>
   <button id="stopButton">Stop</button>
   <button id="saveButton">Save</button>
+
   <div
-    id="ibkrDownloadStatus"
-    style="margin-top:8px;font-size:12px;"
+    id="ibkrStatus"
+    style="margin-top:8px; max-width:400px;"
   >
     Ready
   </div>
@@ -33,109 +42,123 @@ document.body.appendChild(container);
 
 /*
  * ============================================================
- * State
+ * Configuration
  * ============================================================
  */
 
-const CSV_HEADER = 'Name,Region,Type,ISIN,MinimalInv,YTD\n';
+const PAGE_SIZE = 50;
 
-let filteredData = CSV_HEADER;
-
-let flag = false;
-
-let currentMode = null;
-
-let pageNumber = 0;
-
-let totalRowsSaved = 0;
-
-let totalRowsSkipped = 0;
+const CSV_HEADER =
+  'Name,Region,Type,ISIN,MinimalInv,YTD\n';
 
 
 /*
  * ============================================================
- * Utility functions
+ * State
  * ============================================================
  */
 
-/**
- * Update status displayed in the plugin box.
- */
-function setStatus(message) {
-  const status = document.getElementById('ibkrDownloadStatus');
+let csvData = CSV_HEADER;
 
-  if (status) {
-    status.innerText = message;
+let running = false;
+
+let currentPage = 1;
+
+let totalFunds = null;
+
+let totalPages = null;
+
+let downloaded = 0;
+
+let saved = 0;
+
+let skipped = 0;
+
+
+/*
+ * ============================================================
+ * UI
+ * ============================================================
+ */
+
+function setStatus(message) {
+  const element =
+    document.getElementById('ibkrStatus');
+
+  if (element) {
+    element.innerText = message;
   }
 
-  console.log('[IBKR Data Filter]', message);
+  console.log('[IBKR]', message);
 }
 
 
-/**
- * Convert a value into a safe CSV value.
- *
- * Handles:
- *   commas
- *   quotes
- *   line breaks
- *   null
- *   undefined
+/*
+ * ============================================================
+ * CSV
+ * ============================================================
  */
+
 function csvValue(value) {
+  let text = '';
+
   try {
-    let text = String(value ?? '');
-
     if (
-      text.includes(',') ||
-      text.includes('"') ||
-      text.includes('\n') ||
-      text.includes('\r')
+      value !== null &&
+      value !== undefined
     ) {
-      text = '"' + text.replace(/"/g, '""') + '"';
+      text = String(value);
     }
-
-    return text;
-
   } catch (error) {
-    console.error(
-      '[IBKR Data Filter] CSV conversion error:',
-      error
-    );
-
     return '';
   }
-}
 
-
-/**
- * Safely read text from a table cell.
- *
- * This function itself does not consider N/A an error.
- * N/A will simply be returned as "N/A".
- */
-function getCellText(cell) {
-  if (!cell) {
-    throw new Error('Cell does not exist');
+  if (
+    text.includes(',') ||
+    text.includes('"') ||
+    text.includes('\n') ||
+    text.includes('\r')
+  ) {
+    text =
+      '"' +
+      text.replace(/"/g, '""') +
+      '"';
   }
 
-  return (cell.innerText ?? '').trim();
+  return text;
 }
 
 
-/**
- * Parse YTD for FILTER MODE ONLY.
- *
- * Examples:
- *
- * "12.34%"  -> 12.34
- * "-5.67%"  -> -5.67
- * "N/A"     -> NaN
- * "--"      -> NaN
- * ""        -> NaN
+function addFund(fund) {
+  csvData +=
+    csvValue(fund.NAME) + ',' +
+    csvValue(fund.FUND_GEO) + ',' +
+    csvValue(fund.INVEST_TYPE) + ',' +
+    csvValue(fund.ISIN) + ',' +
+    csvValue(fund.INITIAL_INVEST) + ',' +
+    csvValue(fund.PERF) + '\n';
+
+  saved++;
+}
+
+
+/*
+ * ============================================================
+ * YTD parser
+ * ============================================================
  */
+
 function parseYTD(value) {
-  const text = String(value ?? '').trim();
+
+  if (
+    value === null ||
+    value === undefined
+  ) {
+    return NaN;
+  }
+
+  const text =
+    String(value).trim();
 
   if (!text) {
     return NaN;
@@ -145,7 +168,8 @@ function parseYTD(value) {
     return NaN;
   }
 
-  const cleaned = text.replace(/[^0-9.-]/g, '');
+  const cleaned =
+    text.replace(/[^0-9.-]/g, '');
 
   if (
     !cleaned ||
@@ -156,560 +180,670 @@ function parseYTD(value) {
     return NaN;
   }
 
-  const valueNumber = parseFloat(cleaned);
+  const number =
+    Number.parseFloat(cleaned);
 
-  if (!Number.isFinite(valueNumber)) {
-    return NaN;
-  }
-
-  return valueNumber;
+  return Number.isFinite(number)
+    ? number
+    : NaN;
 }
 
 
 /*
  * ============================================================
- * Row parser
+ * API
  * ============================================================
  */
 
-/**
- * Parse one IBKR fund row.
- *
- * Current IBKR column mapping from your original extension:
- *
- * cells[0]  = Name
- * cells[3]  = Type
- * cells[8]  = YTD
- * cells[11] = Region
- * cells[14] = ISIN
- * cells[17] = MinimalInv
- *
- * If the table structure is malformed and one of these cells
- * doesn't exist, this function throws an error.
- *
- * The calling loop catches the error and skips ONLY that row.
- */
-function parseRow(row) {
-  const cells = row.querySelectorAll('td');
+async function getPage(page) {
 
-  /*
-   * Header or completely empty table row.
-   */
-  if (!cells || cells.length === 0) {
-    return null;
-  }
+  const url =
+    '/webrest/scanner/funds/funds' +
+    '?residency=NZL' +
+    '&page=' +
+    encodeURIComponent(page);
 
-  const nameCell = cells[0];
-  const typeCell = cells[3];
-  const ytdCell = cells[8];
-  const regionCell = cells[11];
-  const isinCell = cells[14];
-  const miniCell = cells[17];
+  const response =
+    await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        'Accept': 'application/json'
+      }
+    });
 
-  /*
-   * Missing expected structure = malformed row.
-   *
-   * Throw here so the individual row catch can handle it.
-   */
-  if (
-    !nameCell ||
-    !typeCell ||
-    !ytdCell ||
-    !regionCell ||
-    !isinCell ||
-    !miniCell
-  ) {
+  if (!response.ok) {
     throw new Error(
-      `Unexpected column count: ${cells.length}`
+      `HTTP ${response.status} ${response.statusText}`
     );
   }
 
-  return {
-    name: getCellText(nameCell),
-    region: getCellText(regionCell),
-    type: getCellText(typeCell),
-    isin: getCellText(isinCell),
-    minimalInv: getCellText(miniCell),
-    ytd: getCellText(ytdCell)
-  };
+  const data =
+    await response.json();
+
+  if (!data) {
+    throw new Error(
+      'Empty API response'
+    );
+  }
+
+  if (!Array.isArray(data.funds)) {
+    throw new Error(
+      'API response does not contain funds array'
+    );
+  }
+
+  return data;
 }
 
 
 /*
  * ============================================================
- * Add row to CSV
+ * Retry failed page
  * ============================================================
  */
 
-function addRowToCSV(data) {
-  filteredData +=
-    csvValue(data.name) + ',' +
-    csvValue(data.region) + ',' +
-    csvValue(data.type) + ',' +
-    csvValue(data.isin) + ',' +
-    csvValue(data.minimalInv) + ',' +
-    csvValue(data.ytd) + '\n';
+async function getPageWithRetry(
+  page,
+  maxAttempts = 3
+) {
 
-  totalRowsSaved++;
-}
+  let lastError;
 
+  for (
+    let attempt = 1;
+    attempt <= maxAttempts;
+    attempt++
+  ) {
 
-/*
- * ============================================================
- * Process current page - FILTER MODE
- * ============================================================
- */
-
-function processFilterPage(minYTD) {
-  const rows =
-    document.querySelectorAll('table[role="grid"] tr');
-
-  rows.forEach((row, index) => {
     try {
 
-      const data = parseRow(row);
+      return await getPage(page);
 
-      /*
-       * Header / empty row.
-       */
-      if (!data) {
-        return;
+    } catch (error) {
+
+      lastError = error;
+
+      console.error(
+        `[IBKR] Page ${page} attempt ` +
+        `${attempt}/${maxAttempts} failed:`,
+        error
+      );
+
+      if (attempt < maxAttempts) {
+
+        setStatus(
+          `Page ${page} failed. ` +
+          `Retrying (${attempt}/${maxAttempts})...`
+        );
+
+        await sleep(2000);
       }
+    }
+  }
+
+  throw lastError;
+}
+
+
+function sleep(ms) {
+  return new Promise(
+    resolve =>
+      setTimeout(resolve, ms)
+  );
+}
+
+
+/*
+ * ============================================================
+ * Process individual fund
+ * ============================================================
+ */
+
+function processFund(
+  fund,
+  mode,
+  minYTD
+) {
+
+  try {
+
+    if (
+      !fund ||
+      typeof fund !== 'object'
+    ) {
+      throw new Error(
+        'Invalid fund object'
+      );
+    }
+
+
+    /*
+     * DOWNLOAD ALL
+     *
+     * Don't parse fields.
+     * Save exactly what API returned.
+     *
+     * null -> blank CSV field
+     */
+
+    if (mode === 'all') {
+
+      addFund(fund);
+
+      return;
+    }
+
+
+    /*
+     * FILTER MODE
+     */
+
+    if (mode === 'filter') {
+
+      const ytd =
+        parseYTD(fund.PERF);
 
       /*
-       * YTD parsing is required ONLY for filtering.
+       * Invalid / N/A YTD:
+       * skip this fund only.
        */
-      const ytdNumber = parseYTD(data.ytd);
 
-      /*
-       * N/A / invalid YTD:
-       *
-       * Skip the fund because we cannot determine whether
-       * it meets the requested YTD threshold.
-       */
-      if (!Number.isFinite(ytdNumber)) {
-        totalRowsSkipped++;
+      if (!Number.isFinite(ytd)) {
+
+        skipped++;
 
         console.warn(
-          `[IBKR Data Filter] Page ${pageNumber}, ` +
-          `row ${index}: invalid YTD. Skipping row.`,
-          data
+          '[IBKR] Invalid YTD, skipping:',
+          fund.NAME,
+          fund.PERF
         );
 
         return;
       }
 
-      /*
-       * Apply minimum YTD filter.
-       */
-      if (ytdNumber >= minYTD) {
-        addRowToCSV(data);
+
+      if (ytd >= minYTD) {
+        addFund(fund);
       }
 
-    } catch (error) {
-
-      /*
-       * MOST IMPORTANT:
-       *
-       * Any error processing one row affects ONLY this row.
-       * The forEach continues processing the remaining rows.
-       */
-      totalRowsSkipped++;
-
-      console.error(
-        `[IBKR Data Filter] Page ${pageNumber}, ` +
-        `row ${index}: error parsing row. Skipping.`,
-        error,
-        row
-      );
+      return;
     }
-  });
-}
 
 
-/*
- * ============================================================
- * Process current page - DOWNLOAD ALL MODE
- * ============================================================
- */
-
-function processAllPage() {
-  const rows =
-    document.querySelectorAll('table[role="grid"] tr');
-
-  rows.forEach((row, index) => {
-    try {
-
-      const data = parseRow(row);
-
-      /*
-       * Header / empty row.
-       */
-      if (!data) {
-        return;
-      }
-
-      /*
-       * IMPORTANT:
-       *
-       * Do NOT parse YTD here.
-       *
-       * Download All means download the value exactly as IBKR
-       * displays it.
-       *
-       * Examples:
-       *
-       * 12.5% -> save
-       * -8.1% -> save
-       * N/A   -> save
-       * --    -> save
-       * empty -> save
-       */
-
-      addRowToCSV(data);
-
-    } catch (error) {
-
-      /*
-       * Any unexpected parsing/DOM error skips ONLY this row.
-       */
-      totalRowsSkipped++;
-
-      console.error(
-        `[IBKR Data Filter] Page ${pageNumber}, ` +
-        `row ${index}: error parsing row. Skipping.`,
-        error,
-        row
-      );
-    }
-  });
-}
-
-
-/*
- * ============================================================
- * Pagination
- * ============================================================
- */
-
-function goToNextPage(callback) {
-
-  if (!flag) {
-    setStatus(
-      `Stopped. ${totalRowsSaved} rows collected.`
+    throw new Error(
+      `Unknown mode: ${mode}`
     );
 
-    return;
-  }
+  } catch (error) {
 
-  const nextPageButton =
-    document.querySelector(
-      'button[aria-label="Next Page"]'
-    );
+    skipped++;
 
-  /*
-   * No Next Page button.
-   *
-   * Don't crash.
-   */
-  if (!nextPageButton) {
     console.error(
-      '[IBKR Data Filter] Next Page button not found.'
+      '[IBKR] Error processing fund. Skipping:',
+      fund,
+      error
     );
+  }
+}
+
+
+/*
+ * ============================================================
+ * Main downloader
+ * ============================================================
+ */
+
+async function startDownload(
+  mode,
+  minYTD = null
+) {
+
+  if (running) {
 
     setStatus(
-      `Next Page button not found. ` +
-      `${totalRowsSaved} rows collected.`
+      'A download is already running.'
     );
 
     return;
   }
 
-  /*
-   * Last page reached.
-   */
-  if (
-    nextPageButton.disabled ||
-    nextPageButton.getAttribute('disabled') !== null
-  ) {
-    flag = false;
-
-    setStatus(
-      `Complete. ${totalRowsSaved} rows saved, ` +
-      `${totalRowsSkipped} skipped.`
-    );
-
-    saveFile();
-
-    return;
-  }
 
   /*
-   * Move to next page.
+   * Reset
    */
-  nextPageButton.click();
 
-  setStatus(
-    `Loading next page... ` +
-    `${totalRowsSaved} rows collected.`
-  );
+  csvData = CSV_HEADER;
 
-  /*
-   * Give IBKR time to update the grid.
-   *
-   * This preserves the general timing approach used by
-   * your original extension.
-   */
-  setTimeout(() => {
+  running = true;
 
-    if (!flag) {
+  currentPage = 1;
+
+  totalFunds = null;
+
+  totalPages = null;
+
+  downloaded = 0;
+
+  saved = 0;
+
+  skipped = 0;
+
+
+  try {
+
+    while (running) {
+
       setStatus(
-        `Stopped. ${totalRowsSaved} rows collected.`
+        totalPages
+          ? `Downloading page ${currentPage}` +
+            ` / ${totalPages}...`
+          : `Downloading page ${currentPage}...`
+      );
+
+
+      /*
+       * Get page
+       */
+
+      const data =
+        await getPageWithRetry(
+          currentPage
+        );
+
+
+      /*
+       * Get total count from API
+       */
+
+      if (
+        totalFunds === null &&
+        Number.isFinite(
+          Number(data.total)
+        )
+      ) {
+
+        totalFunds =
+          Number(data.total);
+
+        totalPages =
+          Math.ceil(
+            totalFunds /
+            PAGE_SIZE
+          );
+
+        console.log(
+          `[IBKR] Total funds: ${totalFunds}`
+        );
+
+        console.log(
+          `[IBKR] Total pages: ${totalPages}`
+        );
+      }
+
+
+      /*
+       * Empty page
+       */
+
+      if (data.funds.length === 0) {
+
+        console.warn(
+          `[IBKR] Page ${currentPage} ` +
+          'returned zero funds.'
+        );
+
+        break;
+      }
+
+
+      /*
+       * Process each fund independently
+       */
+
+      for (const fund of data.funds) {
+
+        if (!running) {
+          break;
+        }
+
+        downloaded++;
+
+        processFund(
+          fund,
+          mode,
+          minYTD
+        );
+      }
+
+
+      /*
+       * User pressed Stop
+       */
+
+      if (!running) {
+        break;
+      }
+
+
+      /*
+       * Progress
+       */
+
+      setStatus(
+        `Page ${currentPage}` +
+        (totalPages
+          ? ` / ${totalPages}`
+          : '') +
+        ` | Read: ${downloaded}` +
+        (totalFunds !== null
+          ? ` / ${totalFunds}`
+          : '') +
+        ` | Saved: ${saved}` +
+        ` | Skipped: ${skipped}`
+      );
+
+
+      /*
+       * Last page according to total
+       */
+
+      if (
+        totalPages !== null &&
+        currentPage >= totalPages
+      ) {
+        break;
+      }
+
+
+      /*
+       * Safety:
+       *
+       * Normally all non-final pages
+       * contain exactly 50 funds.
+       *
+       * If we don't know total and get
+       * fewer than 50, treat as last page.
+       */
+
+      if (
+        totalPages === null &&
+        data.funds.length < PAGE_SIZE
+      ) {
+        break;
+      }
+
+
+      currentPage++;
+
+
+      /*
+       * Small delay so we don't hammer
+       * IBKR with requests.
+       */
+
+      await sleep(1000);
+    }
+
+
+    /*
+     * User manually stopped
+     */
+
+    if (!running) {
+
+      setStatus(
+        `Stopped at page ${currentPage}. ` +
+        `Read ${downloaded}` +
+        (totalFunds !== null
+          ? ` / ${totalFunds}`
+          : '') +
+        `. Saved ${saved}. ` +
+        `Skipped ${skipped}.`
       );
 
       return;
     }
 
-    callback();
-
-  }, 10000);
-}
-
-
-/*
- * ============================================================
- * FILTER crawler
- * ============================================================
- */
-
-function filterAndSave(minYTD) {
-
-  if (!flag) {
-    return;
-  }
-
-  pageNumber++;
-
-  setStatus(
-    `Filtering page ${pageNumber}...`
-  );
-
-  try {
-
-    processFilterPage(minYTD);
-
-  } catch (error) {
 
     /*
-     * Page-level protection.
-     *
-     * Normally row errors are already caught individually.
-     * This protects against an unexpected problem outside
-     * individual row parsing.
+     * Finished normally
      */
-    console.error(
-      `[IBKR Data Filter] Error processing page ${pageNumber}:`,
-      error
-    );
-  }
 
-  goToNextPage(
-    () => filterAndSave(minYTD)
-  );
-}
+    running = false;
 
 
-/*
- * ============================================================
- * DOWNLOAD ALL crawler
- * ============================================================
- */
+    /*
+     * Verify count
+     */
 
-function downloadAll() {
+    if (
+      totalFunds !== null &&
+      downloaded !== totalFunds
+    ) {
 
-  if (!flag) {
-    return;
-  }
+      setStatus(
+        `Finished, but count mismatch! ` +
+        `IBKR: ${totalFunds}, ` +
+        `Downloaded: ${downloaded}, ` +
+        `Saved: ${saved}, ` +
+        `Skipped: ${skipped}.`
+      );
 
-  pageNumber++;
+      console.warn(
+        '[IBKR] Download count mismatch:',
+        {
+          totalFunds,
+          downloaded,
+          saved,
+          skipped
+        }
+      );
 
-  setStatus(
-    `Downloading page ${pageNumber}...`
-  );
+    } else {
 
-  try {
+      setStatus(
+        `Complete. ` +
+        `Read ${downloaded}` +
+        (totalFunds !== null
+          ? ` / ${totalFunds}`
+          : '') +
+        `. Saved ${saved}. ` +
+        `Skipped ${skipped}.`
+      );
+    }
 
-    processAllPage();
+
+    /*
+     * Automatically save
+     */
+
+    saveFile();
+
 
   } catch (error) {
 
+    running = false;
+
     console.error(
-      `[IBKR Data Filter] Error processing page ${pageNumber}:`,
+      '[IBKR] Download stopped because ' +
+      'page request failed:',
       error
     );
-  }
 
-  goToNextPage(downloadAll);
+    setStatus(
+      `Download failed at page ` +
+      `${currentPage}. ` +
+      `${saved} rows are available. ` +
+      `Click Save to keep them.`
+    );
+  }
 }
 
 
 /*
  * ============================================================
- * Save CSV
+ * Save
  * ============================================================
  */
 
 function saveFile() {
+
   try {
 
-    const blob = new Blob(
-      [filteredData],
-      {
-        type: 'text/csv;charset=utf-8;'
-      }
+    const blob =
+      new Blob(
+        [csvData],
+        {
+          type:
+            'text/csv;charset=utf-8;'
+        }
+      );
+
+
+    const url =
+      URL.createObjectURL(blob);
+
+
+    const link =
+      document.createElement('a');
+
+    link.href = url;
+
+    link.download =
+      'IBKR_Funds_NZL.csv';
+
+    document.body.appendChild(link);
+
+    link.click();
+
+    link.remove();
+
+
+    setTimeout(
+      () =>
+        URL.revokeObjectURL(url),
+      1000
     );
 
-    const url = URL.createObjectURL(blob);
-
-    const a = document.createElement('a');
-
-    a.href = url;
-    a.download = 'Data.csv';
-
-    document.body.appendChild(a);
-
-    a.click();
-
-    document.body.removeChild(a);
-
-    /*
-     * Release browser memory.
-     */
-    setTimeout(() => {
-      URL.revokeObjectURL(url);
-    }, 1000);
 
   } catch (error) {
 
     console.error(
-      '[IBKR Data Filter] Error saving CSV:',
+      '[IBKR] CSV save failed:',
       error
     );
 
-    setStatus('Error saving CSV. Check console.');
+    setStatus(
+      'CSV save failed. Check console.'
+    );
   }
 }
 
 
 /*
  * ============================================================
- * Reset crawler
+ * Buttons
  * ============================================================
  */
 
-function resetCrawler(mode) {
-
-  filteredData = CSV_HEADER;
-
-  flag = true;
-
-  currentMode = mode;
-
-  pageNumber = 0;
-
-  totalRowsSaved = 0;
-
-  totalRowsSkipped = 0;
-}
-
 
 /*
- * ============================================================
- * Filter button
- * ============================================================
+ * FILTER
  */
 
 document
   .getElementById('filterButton')
-  .addEventListener('click', () => {
+  .addEventListener(
+    'click',
+    () => {
 
-    const input =
-      document.getElementById('minYTD');
+      const value =
+        document
+          .getElementById('minYTD')
+          .value;
 
-    const minYTD =
-      parseFloat(input.value);
+      const minYTD =
+        Number.parseFloat(value);
 
-    if (!Number.isFinite(minYTD)) {
+      if (
+        !Number.isFinite(minYTD)
+      ) {
 
-      setStatus(
-        'Please enter a valid minimum YTD.'
+        setStatus(
+          'Enter a valid minimum YTD.'
+        );
+
+        return;
+      }
+
+
+      startDownload(
+        'filter',
+        minYTD
       );
-
-      return;
     }
-
-    resetCrawler('filter');
-
-    setStatus(
-      `Starting filter: YTD >= ${minYTD}`
-    );
-
-    filterAndSave(minYTD);
-  });
+  );
 
 
 /*
- * ============================================================
- * Download All button
- * ============================================================
+ * DOWNLOAD ALL
  */
 
 document
-  .getElementById('downloadAllButton')
-  .addEventListener('click', () => {
+  .getElementById(
+    'downloadAllButton'
+  )
+  .addEventListener(
+    'click',
+    () => {
 
-    resetCrawler('all');
+      startDownload('all');
 
-    setStatus(
-      'Starting full download...'
-    );
-
-    downloadAll();
-  });
+    }
+  );
 
 
 /*
- * ============================================================
- * Stop button
- * ============================================================
+ * STOP
  */
 
 document
   .getElementById('stopButton')
-  .addEventListener('click', () => {
+  .addEventListener(
+    'click',
+    () => {
 
-    flag = false;
+      if (!running) {
 
-    setStatus(
-      `Stopped. ${totalRowsSaved} rows collected. ` +
-      `Click Save to download current data.`
-    );
-  });
+        setStatus(
+          'No download is running.'
+        );
+
+        return;
+      }
+
+      running = false;
+
+      setStatus(
+        'Stopping...'
+      );
+
+    }
+  );
 
 
 /*
- * ============================================================
- * Save button
- * ============================================================
+ * SAVE CURRENT DATA
  */
 
 document
   .getElementById('saveButton')
-  .addEventListener('click', () => {
+  .addEventListener(
+    'click',
+    () => {
 
-    saveFile();
+      saveFile();
 
-    setStatus(
-      `Saved ${totalRowsSaved} current rows.`
-    );
-  });
+    }
+  );
